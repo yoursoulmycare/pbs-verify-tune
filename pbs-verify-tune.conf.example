@@ -1,0 +1,48 @@
+# ==============================================================================
+# pbs-verify-tune.conf.example
+# Copy this file to 'pbs-verify-tune.conf' and fill in your details.
+# ==============================================================================
+
+# --- REQUIRED PARAMETERS ---
+
+# Name of the PBS datastore as registered in PBS.
+# EXAMPLE: "backup_vm"
+DATASTORE=""
+
+# Optional namespace. Leave empty if unused.
+NAMESPACE=""
+
+# Snapshot ID to verify.
+# FORMAT: <type>/<id>/<time>
+# EXAMPLE: "vm/105/2026-11-29T00:30:22Z"
+SNAPSHOT_ID=""
+
+# --- TUNING PARAMETERS ---
+
+# Number of runs per thread count to calculate the average speed.
+# Higher values = more stable results, but longer testing time.
+# Recommended: 3 to 10.
+RUNS_PER_STEP=5
+
+# Maximum number of reader threads to test before giving up.
+# Note: This depends on your storage backend (HDD RAID, NVMe, ZFS, etc.).
+MAX_READERS=32
+
+# --- AUTHENTICATION ---
+
+# PBS User (usually root@pam)
+PBS_USER="root@pam"
+
+# Token Name (leave EMPTY if you use a password instead of an API token).
+# EXAMPLE: "mytoken"
+PBS_TOKEN_NAME=""
+
+# Password or API Token Secret.
+# REQUIRED: The script runs tests in the background and cannot prompt for a password.
+# If using an API token, paste the secret here.
+# If using a standard user (e.g., root@pam), paste the user's password here.
+PBS_PASSWORD=""
+
+# SSL Certificate Fingerprint (required for self-signed certificates).
+# Get it with: openssl x509 -in /etc/proxmox-backup/proxy.pem -noout -fingerprint -sha256
+PBS_FINGERPRINT=""
