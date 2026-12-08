@@ -19,7 +19,7 @@ SNAPSHOT_ID=""
 
 # --- TUNING PARAMETERS ---
 
-# Number of runs per thread count to calculate the average speed.
+# Number of runs per thread count to calculate the median speed.
 # Higher values = more stable results, but longer testing time.
 # Recommended: 3 to 10.
 RUNS_PER_STEP=5

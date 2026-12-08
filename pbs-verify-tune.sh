@@ -1,10 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ==============================================================================
 # pbs-verify-tune.sh
 # Tune verification threads for Proxmox Backup Server (PBS).
 #
 # This script automates the process of finding the optimal number of read
 # and verify threads for your specific hardware by running adaptive tests.
+# Uses Median (P50) for robust performance evaluation.
+# Compares new results against the absolute peak to accurately detect plateaus.
 # ==============================================================================
 
 set -euo pipefail
@@ -49,32 +51,6 @@ get_logical_cores() {
     nproc
 }
 
-run_with_spinner() {
-    local msg="$1"; shift
-    local logfile="$1"; shift
-    "$@" > "$logfile" 2>&1 &
-    local pid=$!
-
-    local spin='-\|/'
-    local i=0
-    printf "%s " "$msg"
-    while kill -0 $pid 2>/dev/null; do
-        i=$(( (i+1) %4 ))
-        printf "\b%s" "${spin:$i:1}"
-        sleep 1
-    done
-    printf "\b \n"
-
-    wait $pid
-    local exit_code=$?
-    if [ $exit_code -ne 0 ]; then
-        err "Command failed (exit $exit_code). See log: $logfile"
-        tail -n 5 "$logfile" | sed 's/^/    /' >&2
-        return $exit_code
-    fi
-    return 0
-}
-
 # ============================================================
 # INIT & LOAD CONFIG
 # ============================================================
@@ -103,15 +79,10 @@ source "$CONFIG_FILE"
 RUNS_PER_STEP="${RUNS_PER_STEP:-5}"
 MAX_READERS="${MAX_READERS:-32}"
 
-# Export password for proxmox-backup tools
 export PBS_PASSWORD="${PBS_PASSWORD:-}"
-if [ -n "${PBS_FINGERPRINT:-}" ]; then export PBS_FINGERPRINT; fi
-
 PBS_USER="${PBS_USER:-root@pam}"
 if [ -n "${PBS_TOKEN_NAME:-}" ]; then
-    REPO_STR="${PBS_USER}!${PBS_TOKEN_NAME}@localhost:${DATASTORE}"
-else
-    REPO_STR="${PBS_USER}@localhost:${DATASTORE}"
+    export PBS_API_TOKEN="${PBS_USER}!${PBS_TOKEN_NAME}"
 fi
 
 # ============================================================
@@ -119,10 +90,10 @@ fi
 # ============================================================
 check_all() {
     local ok=1
-    [ "$EUID" -eq 0 ] || { err "must run as root"; ok=0; }
+    [ "$EUID" -eq 0 ] || { err "must run as root (required for dropping caches)"; ok=0; }
 
     local missing=()
-    for c in proxmox-backup-client proxmox-backup-manager proxmox-backup-debug iostat vmstat jq; do
+    for c in proxmox-backup-manager proxmox-backup-debug iostat vmstat jq; do
         command -v "$c" >/dev/null 2>&1 || missing+=("$c")
     done
     if [ ${#missing[@]} -gt 0 ]; then
@@ -134,11 +105,8 @@ check_all() {
     [ -n "${DATASTORE:-}" ]   || { err "DATASTORE is empty in config";   ok=0; }
     [ -n "${SNAPSHOT_ID:-}" ] || { err "SNAPSHOT_ID is empty in config"; ok=0; }
     
-    # Prevent interactive password prompt deadlock in background tasks
-    if [ -z "${PBS_PASSWORD:-}" ]; then
-        err "PBS_PASSWORD is empty in config."
-        err "The script runs in the background and cannot prompt for a password interactively."
-        err "Please set PBS_PASSWORD (either your user password or API token secret) in the config."
+    if [ -z "${PBS_PASSWORD:-}" ] && [ -z "${PBS_TOKEN_NAME:-}" ]; then
+        err "PBS_PASSWORD or PBS_TOKEN_NAME must be set in config."
         ok=0
     fi
 
@@ -147,7 +115,7 @@ check_all() {
 }
 
 # ============================================================
-# CORE RUNNER (Averaged over configured runs)
+# CORE RUNNER (Calculates Median and Min/Max for both Speed and Time)
 # ============================================================
 run_verify_step() {
     local rt=$1
@@ -158,51 +126,128 @@ run_verify_step() {
     local rest="${SNAPSHOT_ID#*/}"
     local sid="${rest%%/*}"
     local stime="${rest#*/}"
-
     local stimestamp
     stimestamp=$(date -u -d "$stime" +%s 2>/dev/null) || { err "cannot parse time: $stime"; return 1; }
 
-    local total_speed="0"
-    local valid_runs=0
     local endpoint="/admin/datastore/${DATASTORE}/verify"
-    local cmd=(proxmox-backup-debug api create "$endpoint" \
-        --backup-type "$stype" \
-        --backup-id "$sid" \
-        --backup-time "$stimestamp" \
-        --read-threads "$rt" \
-        --verify-threads "$vt" \
-        --ignore-verified false)
+    local ns_arg=()
+    if [ -n "${NAMESPACE:-}" ]; then
+        ns_arg=(--ns "$NAMESPACE")
+    fi
+
+    local speeds=()
+    local times=()
 
     for i in $(seq 1 "$RUNS_PER_STEP"); do
         local vlog="${prefix}_verify_${i}.log"
         local ilog="${prefix}_iostat_${i}.log"
+        
+        # Drop caches to force physical disk reads
+        sync && echo 3 > /proc/sys/vm/drop_caches
 
+        # Start task (--ignore-verified false forces re-verification)
+        local upid
+        upid=$(proxmox-backup-debug api create "$endpoint" \
+            --backup-type "$stype" \
+            --backup-id "$sid" \
+            --backup-time "$stimestamp" \
+            "${ns_arg[@]}" \
+            --read-threads "$rt" \
+            --verify-threads "$vt" \
+            --ignore-verified false \
+            --output-format json 2>/dev/null | jq -r '.' 2>/dev/null || true)
+
+        if [[ ! "$upid" =~ ^UPID: ]]; then
+            err "Failed to start task. Check privileges and parameters."
+            continue
+        fi
+
+        # Start iostat in background
         iostat -xz 2 > "$ilog" 2>&1 & local ios_pid=$!
 
-        run_with_spinner "    Run $i/$RUNS_PER_STEP (R:$rt, V:$vt)..." "$vlog" "${cmd[@]}" || true
+        # Wait for completion
+        local spin='-\|/'
+        local spin_idx=0
+        local task_state="running"
+        local exit_status=""
+        
+        while true; do
+            spin_idx=$(( (spin_idx+1) % 4 ))
+            printf "\r    Run %d/%d (R:%d, V:%d)... %s " "$i" "$RUNS_PER_STEP" "$rt" "$vt" "${spin:$spin_idx:1}"
+            
+            local status_json
+            status_json=$(proxmox-backup-debug api get "/nodes/localhost/tasks/${upid}/status" --output-format json 2>/dev/null || true)
+            task_state=$(echo "$status_json" | jq -r '.status // "unknown"' 2>/dev/null || echo "unknown")
+            exit_status=$(echo "$status_json" | jq -r '.exitstatus // "unknown"' 2>/dev/null || echo "unknown")
+            
+            if [[ "$task_state" == "stopped" ]]; then
+                break
+            fi
+            sleep 1
+        done
+        
+        printf "\r    Run %d/%d (R:%d, V:%d)... " "$i" "$RUNS_PER_STEP" "$rt" "$vt"
+
+        if [[ "$exit_status" == "OK" ]] || [[ "$exit_status" == WARNINGS* ]]; then
+            echo -e "\033[1;32mDONE\033[0m"
+        else
+            echo -e "\033[1;31mERROR ($exit_status)\033[0m"
+        fi
 
         kill $ios_pid 2>/dev/null || true
         wait $ios_pid 2>/dev/null || true
 
-        local speed
-        speed=$(grep -oP 'speed \K[0-9.]+' "$vlog" | tail -n 1 || true)
+        # Fetch task log and parse metrics
+        proxmox-backup-manager task log "$upid" > "$vlog" 2>/dev/null || true
         
-        if [ -n "$speed" ] && [ "$speed" != "0" ]; then
-            total_speed=$(awk -v t="$total_speed" -v s="$speed" 'BEGIN{printf "%.2f", t+s}')
-            valid_runs=$((valid_runs + 1))
-            printf '      speed: %s MiB/s\n' "$speed"
+        local speed time_taken
+        speed=$(grep -oP 'speed \K[0-9.]+' "$vlog" | tail -n 1 || true)
+        time_taken=$(grep -oP 'in \K[0-9.]+(?= seconds)' "$vlog" | tail -n 1 || true)
+        
+        if [ -n "$speed" ] && [ "$speed" != "0" ] && [ -n "$time_taken" ]; then
+            speeds+=("$speed")
+            times+=("$time_taken")
+            printf "      speed: %s MiB/s (Time: %s sec)\n" "$speed" "$time_taken"
         else
-            warn "      run failed or speed not found"
+            warn "      speed or time not found in log!"
         fi
     done
 
-    local avg_speed="0"
-    if [ "$valid_runs" -gt 0 ]; then
-        avg_speed=$(awk -v t="$total_speed" -v n="$valid_runs" 'BEGIN{printf "%.2f", t/n}')
+    local median_speed="0" min_speed="0"
+    local median_time="0" max_time="0"
+    
+    if [ ${#speeds[@]} -gt 0 ]; then
+        local stats
+        stats=$(printf "%s\n" "${speeds[@]}" | sort -n | awk '
+            { a[NR]=$1 }
+            END {
+                min=a[1];
+                if (NR%2==1) median=a[(NR+1)/2];
+                else median=(a[NR/2]+a[NR/2+1])/2;
+                printf "%.2f %.2f", median, min;
+            }'
+        )
+        read -r median_speed min_speed <<< "$stats"
     fi
 
-    echo "$avg_speed" > "${prefix}_speed"
-    echo -e "    -> Average speed: \033[1;32m$avg_speed MiB/s\033[0m"
+    if [ ${#times[@]} -gt 0 ]; then
+        local tstats
+        tstats=$(printf "%s\n" "${times[@]}" | sort -n | awk '
+            { a[NR]=$1 }
+            END {
+                max=a[NR];
+                if (NR%2==1) median=a[(NR+1)/2];
+                else median=(a[NR/2]+a[NR/2+1])/2;
+                printf "%.2f %.2f", median, max;
+            }'
+        )
+        read -r median_time max_time <<< "$tstats"
+    fi
+
+    echo "$median_speed $min_speed $median_time $max_time" > "${prefix}_speed"
+    
+    echo -e "    -> Median speed: \033[1;32m$median_speed MiB/s\033[0m (Min: $min_speed MiB/s)"
+    echo -e "    -> Median time:  \033[1;32m$median_time sec\033[0m (Max: $max_time sec)"
 }
 
 # ============================================================
@@ -210,26 +255,25 @@ run_verify_step() {
 # ============================================================
 find_optimal_readers() {
     hdr "PHASE 1: Finding optimal readers"
-    log "Using $(get_physical_cores) workers as baseline for reader testing."
-
-    local prev_bw="0" rt bw gain
-    local drop_count=0
-    local last_rt=0
-    local max_speed="0"
-    local best_rt="0"
     local phys_cores
     phys_cores=$(get_physical_cores)
+    log "Using $phys_cores workers as baseline for reader testing."
+
+    local max_bw="0" rt median min dummy1 dummy2
+    local drop_count=0
+    local last_rt=0
 
     for rt in $(seq 1 "$MAX_READERS"); do
         sub_hdr "Testing readers=$rt"
-        run_verify_step "$rt" "$phys_cores"
+        run_verify_step "$rt" "$phys_cores" || break
         last_rt=$rt
 
-        bw=$(cat "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed")
+        read -r median min dummy1 dummy2 < "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed"
 
-        if awk -v p="$prev_bw" 'BEGIN{ exit !(p > 0) }'; then
-            gain=$(awk -v a="$prev_bw" -v b="$bw" 'BEGIN{ if(a>0) printf "%.1f", (b-a)/a*100; else print 0 }')
-            log "speed gain: ${gain}%"
+        # Compare to max_bw (the absolute peak)
+        if awk -v p="$max_bw" 'BEGIN{ exit !(p > 0) }'; then
+            gain=$(awk -v a="$max_bw" -v b="$median" 'BEGIN{ if(a>0) printf "%.1f", (b-a)/a*100; else print 0 }')
+            log "gain vs peak ($max_bw): ${gain}%"
 
             if awk -v g="$gain" 'BEGIN{ exit !(g < 1) }'; then
                 drop_count=$((drop_count + 1))
@@ -243,29 +287,22 @@ find_optimal_readers() {
                 break
             fi
         fi
-        prev_bw=$bw
-    done
 
-    for rt in $(seq 1 "$last_rt"); do
-        if [ -f "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed" ]; then
-            local s
-            s=$(cat "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed")
-            if awk -v a="$s" -v b="$max_speed" 'BEGIN{exit !(a>b)}'; then
-                max_speed=$s
-                best_rt=$rt
-            fi
+        # Update max_bw if current is better
+        if awk -v a="$median" -v b="$max_bw" 'BEGIN{exit !(a>b)}'; then
+            max_bw=$median
         fi
     done
 
     local threshold
-    threshold=$(awk -v m="$max_speed" -v p="$THRESHOLD_PCT" 'BEGIN{printf "%.2f", m*(p/100)}')
+    threshold=$(awk -v m="$max_bw" -v p="$THRESHOLD_PCT" 'BEGIN{printf "%.2f", m*(p/100)}')
     local rec_rt="0"
     
     for rt in $(seq 1 "$last_rt"); do
         if [ -f "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed" ]; then
-            local s
-            s=$(cat "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed")
-            if awk -v a="$s" -v t="$threshold" 'BEGIN{exit !(a>=t)}'; then
+            local m
+            m=$(awk '{print $1}' "${OUTPUT_DIR}/rt${rt}_vt${phys_cores}_speed")
+            if awk -v a="$m" -v t="$threshold" 'BEGIN{exit !(a>=t)}'; then
                 rec_rt=$rt
                 break
             fi
@@ -273,7 +310,7 @@ find_optimal_readers() {
     done
 
     REC_READERS=$rec_rt
-    log "Phase 1 complete. Recommended readers: \033[1;36m$rec_rt\033[0m (Max speed: $max_speed MiB/s at $best_rt readers)"
+    log "Phase 1 complete. Recommended readers: \033[1;36m$rec_rt\033[0m (Max median: $max_bw MiB/s)"
 }
 
 # ============================================================
@@ -287,22 +324,21 @@ find_optimal_workers() {
     max_vt=$(get_logical_cores)
     log "Testing workers from 1 to $max_vt (logical cores)."
 
-    local prev_bw="0" vt bw gain
+    local max_bw="0" vt median min dummy1 dummy2
     local drop_count=0
     local last_vt=0
-    local max_speed="0"
-    local best_vt="0"
 
     for vt in $(seq 1 "$max_vt"); do
         sub_hdr "Testing workers=$vt (readers=$best_rt)"
-        run_verify_step "$best_rt" "$vt"
+        run_verify_step "$best_rt" "$vt" || break
         last_vt=$vt
 
-        bw=$(cat "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed")
+        read -r median min dummy1 dummy2 < "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed"
 
-        if awk -v p="$prev_bw" 'BEGIN{ exit !(p > 0) }'; then
-            gain=$(awk -v a="$prev_bw" -v b="$bw" 'BEGIN{ if(a>0) printf "%.1f", (b-a)/a*100; else print 0 }')
-            log "speed gain: ${gain}%"
+        # Compare to max_bw (the absolute peak)
+        if awk -v p="$max_bw" 'BEGIN{ exit !(p > 0) }'; then
+            gain=$(awk -v a="$max_bw" -v b="$median" 'BEGIN{ if(a>0) printf "%.1f", (b-a)/a*100; else print 0 }')
+            log "gain vs peak ($max_bw): ${gain}%"
 
             if awk -v g="$gain" 'BEGIN{ exit !(g < 1) }'; then
                 drop_count=$((drop_count + 1))
@@ -316,29 +352,22 @@ find_optimal_workers() {
                 break
             fi
         fi
-        prev_bw=$bw
-    done
 
-    for vt in $(seq 1 "$last_vt"); do
-        if [ -f "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed" ]; then
-            local s
-            s=$(cat "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed")
-            if awk -v a="$s" -v b="$max_speed" 'BEGIN{exit !(a>b)}'; then
-                max_speed=$s
-                best_vt=$vt
-            fi
+        # Update max_bw if current is better
+        if awk -v a="$median" -v b="$max_bw" 'BEGIN{exit !(a>b)}'; then
+            max_bw=$median
         fi
     done
 
     local threshold
-    threshold=$(awk -v m="$max_speed" -v p="$THRESHOLD_PCT" 'BEGIN{printf "%.2f", m*(p/100)}')
+    threshold=$(awk -v m="$max_bw" -v p="$THRESHOLD_PCT" 'BEGIN{printf "%.2f", m*(p/100)}')
     local rec_vt="0"
     
     for vt in $(seq 1 "$last_vt"); do
         if [ -f "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed" ]; then
-            local s
-            s=$(cat "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed")
-            if awk -v a="$s" -v t="$threshold" 'BEGIN{exit !(a>=t)}'; then
+            local m
+            m=$(awk '{print $1}' "${OUTPUT_DIR}/rt${best_rt}_vt${vt}_speed")
+            if awk -v a="$m" -v t="$threshold" 'BEGIN{exit !(a>=t)}'; then
                 rec_vt=$vt
                 break
             fi
@@ -346,7 +375,7 @@ find_optimal_workers() {
     done
 
     REC_WORKERS=$rec_vt
-    log "Phase 2 complete. Recommended workers: \033[1;36m$rec_vt\033[0m (Max speed: $max_speed MiB/s at $best_vt workers)"
+    log "Phase 2 complete. Recommended workers: \033[1;36m$rec_vt\033[0m (Max median: $max_bw MiB/s)"
 }
 
 # ============================================================

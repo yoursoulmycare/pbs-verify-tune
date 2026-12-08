@@ -20,18 +20,18 @@ This script finds the "sweet spot" for your hardware by running adaptive benchma
 1. **Finds optimal `read-threads` (Readers):** Determines the exact number of threads your storage backend can handle before I/O thrashing occurs.
 2. **Finds optimal `verify-threads` (Workers):** Determines the optimal number of CPU threads to calculate hashes without bottlenecking the storage.
 
-### Key Features
-* **Universal Compatibility:** Works with any storage backend (ZFS, LVM, RAID, single disks, etc.).
+### Key Features & Methodology
+* **Developer-Approved Methodology:** Clears the system RAM cache (`/proc/sys/vm/drop_caches`) before every single run to ensure accurate "cold" reads from the physical disks.
+* **Robust Statistics:** Uses **Median (P50)** for Speed and Time to prevent random disk spikes from skewing results. It also tracks the absolute Minimum Speed and Maximum Time.
+* **Absolute Peak Comparison:** The plateau detection logic compares each new run against the **absolute maximum speed found so far**, ensuring early stopping is accurate even if performance fluctuates.
 * **Two-Phase Benchmarking:** Storage I/O (Readers) then CPU (Workers).
-* **Smart Averaging:** Runs each test multiple times (configurable) to smooth out I/O fluctuations.
-* **Plateau Detection:** Stops automatically after 3 consecutive performance drops, saving you time.
-* **Auto CPU Detection:** Automatically detects physical and logical cores to prevent CPU bottlenecking.
 * **Beautiful CLI:** Color-coded output with a ready-to-copy command for PBS.
 
 ## Prerequisites & Installation
 
-* **Proxmox Backup Server 4.1** or newer (uses `proxmox-backup-debug`).
+* **Proxmox Backup Server 4.1** or newer.
 * `jq`, `sysstat` (`iostat`), and `util-linux`.
+* **Root access** (required to drop RAM caches).
 
 ```bash
 # 1. Install dependencies
@@ -45,7 +45,7 @@ cd pbs-verify-tune
 chmod +x pbs-verify-tune.sh
 ```
 
-## Configuration
+## Configuration & Authentication
 
 1. Copy the example config:
    ```bash
@@ -54,9 +54,16 @@ chmod +x pbs-verify-tune.sh
 2. Edit `pbs-verify-tune.conf`. You must specify:
    * `DATASTORE`: The name of your PBS datastore.
    * `SNAPSHOT_ID`: A test snapshot to verify (e.g., `vm/105/2026-11-29T00:30:22Z`).
-   * `PBS_PASSWORD`: **This field is mandatory.** Because the script runs tests in the background to generate spinners and metrics, it cannot handle interactive password prompts. You must provide your API Token Secret or standard user password here.
+   * `PBS_PASSWORD`: **This field is mandatory.** Because the script runs tests in the background, it cannot handle interactive password prompts.
 
-**Authentication Note:** It is highly recommended to use an **API Token** (with `Datastore.Audit` and `Datastore.Verify` privileges) instead of a root password.
+### 🔑 Required API Token Privileges
+
+It is highly recommended to use an **API Token** instead of a root password. When creating the token in PBS (`Configuration -> Access Control -> API Tokens`), you **must** assign the following privileges:
+
+* `Datastore.Audit`: To inspect the datastore.
+* `Datastore.Read`: To read backup data.
+* `Datastore.Verify`: To initiate the verification task.
+* `Sys.Audit`: To read the task status and logs (required for the script to fetch speed and timing metrics).
 
 ## Usage
 
@@ -64,12 +71,10 @@ chmod +x pbs-verify-tune.sh
    ```bash
    ./pbs-verify-tune.sh --check-only
    ```
-2. **Run the benchmark:**
+2. **Run the benchmark (as root):**
    ```bash
    ./pbs-verify-tune.sh
    ```
-
-*(Note: Total execution time depends on your snapshot size and the `RUNS_PER_STEP` accuracy setting, as the script runs multiple verification cycles).*
 
 At the end of the test, the script will output a ready-to-use command like this:
 ```bash
