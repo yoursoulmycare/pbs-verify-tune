@@ -38,7 +38,7 @@ This script finds the "sweet spot" for your hardware by running adaptive benchma
 apt update && apt install -y sysstat jq util-linux
 
 # 2. Clone the repository
-git clone https://github.com/yourusername/pbs-verify-tune.git
+git clone https://github.com/yoursoulmycare/pbs-verify-tune.git
 cd pbs-verify-tune
 
 # 3. Make executable
