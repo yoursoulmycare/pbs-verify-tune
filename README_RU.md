@@ -38,7 +38,7 @@
 apt update && apt install -y sysstat jq util-linux
 
 # 2. Клонирование репозитория
-git clone https://github.com/yourusername/pbs-verify-tune.git
+git clone https://github.com/yoursoulmycare/pbs-verify-tune.git
 cd pbs-verify-tune
 
 # 3. Права на выполнение
