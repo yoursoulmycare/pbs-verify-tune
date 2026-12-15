@@ -1,6 +1,11 @@
 # ==============================================================================
 # pbs-verify-tune.conf.example
 # Copy this file to 'pbs-verify-tune.conf' and fill in your details.
+#
+# NOTE: This file is OPTIONAL. All parameters can also be passed as
+# command-line options (see --help), and missing required values are
+# requested interactively. If this file exists, it is read first and
+# command-line options take precedence.
 # ==============================================================================
 
 # --- REQUIRED PARAMETERS ---
@@ -25,24 +30,44 @@ SNAPSHOT_ID=""
 RUNS_PER_STEP=5
 
 # Maximum number of reader threads to test before giving up.
-# Note: This depends on your storage backend (HDD RAID, NVMe, ZFS, etc.).
+# Note: PBS accepts at most 32 threads for read/verify, larger values are clamped.
 MAX_READERS=32
 
+# Cache behaviour for every benchmark run:
+#   cold — drop the Linux page cache (/proc/sys/vm/drop_caches) before each run
+#          (measures raw disk reads; default, backwards compatible)
+#   warm — keep caches intact; shows the THEORETICAL MAXIMUM speed
+#          (CPU/RAM-bound instead of disk-bound)
+#   both — run the cold series first, then the warm series; the recommendation
+#          is based on the cold numbers, warm numbers show the upper bound
+# Note: on ZFS datastores drop_caches does not flush the ZFS ARC, and S3/remote
+#       backends have no local page cache at all — for those backends 'warm'
+#       or 'both' gives more meaningful results.
+CACHE_MODE="cold"
+
+# Which benchmark curve drives the recommendation when CACHE_MODE="both":
+#   cold — the disk-bound optimum (default): the smallest thread config
+#          reaching 98% of the cold peak speed
+#   warm — the cache-resident optimum: the smallest thread config reaching
+#          98% of the warm peak speed (maximum speed at the minimal thread
+#          count). Safe on disk-bound datastores (the warm-optimal config does
+#          not hurt cold throughput) and the right choice when snapshots are
+#          verified repeatedly or live in cache; thread counts then scale with
+#          the CPU (up to logical cores)
+# Note: this key is only meaningful when CACHE_MODE="both". In single-cache
+# modes it is ignored ("cold" always recommends cold, "warm" always warm). If
+# you only want the warm optimum, CACHE_MODE="warm" is the simpler and faster
+# choice (no cold runs); RECOMMEND_MODE="warm" is needed only when you also
+# want the cold curve measured alongside for diagnostics.
+RECOMMEND_MODE="cold"
+
+# Safety timeout (seconds) for a single verify run. If a task does not finish
+# within this time, it is stopped and the run is counted as failed.
+TASK_TIMEOUT=7200
+
 # --- AUTHENTICATION ---
-
-# PBS User (usually root@pam)
-PBS_USER="root@pam"
-
-# Token Name (leave EMPTY if you use a password instead of an API token).
-# EXAMPLE: "mytoken"
-PBS_TOKEN_NAME=""
-
-# Password or API Token Secret.
-# REQUIRED: The script runs tests in the background and cannot prompt for a password.
-# If using an API token, paste the secret here.
-# If using a standard user (e.g., root@pam), paste the user's password here.
-PBS_PASSWORD=""
-
-# SSL Certificate Fingerprint (required for self-signed certificates).
-# Get it with: openssl x509 -in /etc/proxmox-backup/proxy.pem -noout -fingerprint -sha256
-PBS_FINGERPRINT=""
+#
+# Nothing to configure here: the script runs as root directly on the PBS
+# host, and proxmox-backup-debug then signs a root@pam ticket with the
+# local keyring and reads the server certificate fingerprint automatically.
+# No password, API token or fingerprint is required.

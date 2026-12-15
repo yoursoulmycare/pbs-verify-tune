@@ -21,9 +21,11 @@ This script finds the "sweet spot" for your hardware by running adaptive benchma
 2. **Finds optimal `verify-threads` (Workers):** Determines the optimal number of CPU threads to calculate hashes without bottlenecking the storage.
 
 ### Key Features & Methodology
-* **Developer-Approved Methodology:** Clears the system RAM cache (`/proc/sys/vm/drop_caches`) before every single run to ensure accurate "cold" reads from the physical disks.
-* **Robust Statistics:** Uses **Median (P50)** for Speed and Time to prevent random disk spikes from skewing results. It also tracks the absolute Minimum Speed and Maximum Time.
-* **Absolute Peak Comparison:** The plateau detection logic compares each new run against the **absolute maximum speed found so far**, ensuring early stopping is accurate even if performance fluctuates.
+* **Developer-Approved Methodology:** Proxmox developers themselves benchmark verification with the page cache dropped — the tests behind the verify thread options used `echo 3 > /proc/sys/vm/drop_caches && time proxmox-backup-manager verify <datastore> --read-threads X --verify-threads Y --ignore-verified false` ([Christian Ebner, pbs-devel, 2025-11-14](https://lore.proxmox.com/pbs-devel/5a731352-1f77-4b15-9a22-7064b70ce519@proxmox.com)). This script automates exactly that approach: the read-threads × verify-threads matrix from those benchmark tables is what the script's two phases reproduce.
+* **Cache-Controlled Benchmarking (`CACHE_MODE`):** In `cold` mode the script clears the Linux page cache (`/proc/sys/vm/drop_caches`) before every run to measure raw disk reads. In `warm` mode caches are kept intact, which reveals the **theoretical maximum** speed (CPU/RAM-bound instead of disk-bound). `both` measures both and reports each. ⚠️ Note: on **ZFS** datastores `drop_caches` does not flush the ZFS ARC, and on **S3/remote** backends there is no local page cache at all — for those backends use `warm`/`both` and interpret cold numbers accordingly. The same applies when PBS runs in a **VM** (datastore via `virtiofs`/`9p`) or on a **network filesystem** (NFS/CIFS/SMB): the guest-side `drop_caches` cannot clear the host's cache (e.g. the Proxmox host's ZFS ARC), so "cold" runs may still be served from host RAM. The preflight detects these setups and warns about them.
+* **Whole-Snapshot Aggregation:** Speed is aggregated over *all* index/archive log lines of the snapshot (total MiB ÷ total seconds), not just the last archive, and both read and decode speeds are reported.
+* **Robust Statistics:** Uses **Median (P50)** for Speed and Time to prevent random disk spikes from skewing results. It also reports the Maximum Time across the counted runs.
+* **Absolute Peak Comparison:** The plateau detection logic compares each new run against the **absolute maximum speed found so far**, ensuring early stopping is accurate even if performance fluctuates. Failed runs are excluded from the statistics instead of being counted as "zero".
 * **Two-Phase Benchmarking:** Storage I/O (Readers) then CPU (Workers).
 * **Beautiful CLI:** Color-coded output with a ready-to-copy command for PBS.
 
@@ -31,7 +33,7 @@ This script finds the "sweet spot" for your hardware by running adaptive benchma
 
 * **Proxmox Backup Server 4.1** or newer.
 * `jq`, `sysstat` (`iostat`), and `util-linux`.
-* **Root access** (required to drop RAM caches).
+* **Root access on the PBS server host** (required to drop RAM caches; also enables automatic local API authentication — no credentials needed).
 
 ```bash
 # 1. Install dependencies
@@ -45,41 +47,84 @@ cd pbs-verify-tune
 chmod +x pbs-verify-tune.sh
 ```
 
-## Configuration & Authentication
+## Configuration
 
-1. Copy the example config:
-   ```bash
-   cp pbs-verify-tune.conf.example pbs-verify-tune.conf
-   ```
-2. Edit `pbs-verify-tune.conf`. You must specify:
-   * `DATASTORE`: The name of your PBS datastore.
-   * `SNAPSHOT_ID`: A test snapshot to verify (e.g., `vm/105/2026-11-29T00:30:22Z`).
-   * `PBS_PASSWORD`: **This field is mandatory.** Because the script runs tests in the background, it cannot handle interactive password prompts.
+All parameters are passed as **GNU-style command-line options** — run `./pbs-verify-tune.sh --help` for the full list:
 
-### 🔑 Required API Token Privileges
+```bash
+./pbs-verify-tune.sh \
+  --datastore backup_vm \
+  --snapshot vm/105/2026-11-29T00:30:22Z \
+  --cache-mode both \
+  --probe-oversubscription
+```
 
-It is highly recommended to use an **API Token** instead of a root password. When creating the token in PBS (`Configuration -> Access Control -> API Tokens`), you **must** assign the following privileges:
+| Option | Config key | Description |
+|---|---|---|
+| `--datastore NAME` | `DATASTORE` | PBS datastore name (**required**) |
+| `--snapshot ID` | `SNAPSHOT_ID` | Test snapshot `<type>/<id>/<time>` (**required**) |
+| `--namespace NS` | `NAMESPACE` | Backup namespace |
+| `--runs N` | `RUNS_PER_STEP` | Runs per thread count (default 5) |
+| `--max-readers N` | `MAX_READERS` | Highest reader count to test, 1–32 (default 32) |
+| `--cache-mode MODE` | `CACHE_MODE` | `cold` (default), `warm`, or `both` — see Methodology above |
+| `--recommend-mode MODE` | `RECOMMEND_MODE` | In `both` mode: which curve drives the recommendation — `cold` (default) or `warm` (see below) |
+| `--timeout SECONDS` | `TASK_TIMEOUT` | Safety timeout per verify run (default 7200) |
+| `--probe-oversubscription` | `PROBE_OVERSUBSCRIPTION` | Measure the overhead beyond the found plateau |
 
-* `Datastore.Audit`: To inspect the datastore.
-* `Datastore.Read`: To read backup data.
-* `Datastore.Verify`: To initiate the verification task.
-* `Sys.Audit`: To read the task status and logs (required for the script to fetch speed and timing metrics).
+The config file `pbs-verify-tune.conf` is **optional** (kept for backward compatibility): if present, it is read first, and command-line options override it. When required values are missing and a terminal is available, the script asks for them interactively.
+
+**Choosing the recommendation driver (`--recommend-mode`).** This option is only meaningful when both curves are measured (`--cache-mode both`) — it decides which of the two the recommendation follows. In a single-cache mode it is ignored: `cold` mode always recommends on the cold curve, `warm` mode always on the warm curve.
+
+| `--cache-mode` | `--recommend-mode` | What is measured | What drives the recommendation |
+|---|---|---|---|
+| `cold` | any | cold only | cold |
+| `warm` | any | warm only | warm |
+| `both` | `cold` (default) | cold + warm | cold |
+| `both` | `warm` | cold + warm | warm |
+
+- `cold` — the disk-bound optimum: the smallest thread configuration reaching 98% of the cold peak. Conservative, ignores cache effects.
+- `warm` — the cache-resident optimum: the smallest thread configuration reaching 98% of the peak warm speed (maximum speed at the minimal thread count). On a disk-bound datastore this never hurts cold throughput (the disk is the bottleneck either way), and it is the right choice when snapshots are verified repeatedly or live in cache — thread counts then scale with the CPU, up to the logical core count. The reader-scan baseline and the worker fallback also use the logical core count.
+
+> **Tip:** if all you want is the warm optimum, run `--cache-mode warm` directly — it measures only the warm curve and produces the very same recommendation, without the extra cold runs. `--recommend-mode warm` is only needed when you also want the cold curve measured alongside it (`--cache-mode both`, for diagnostics: cold floor + warm ceiling). On disk-bound datastores `both` is considerably slower than `warm` alone, because every thread configuration is verified twice and the cold runs dominate the runtime.
+
+### 🔐 Authentication — nothing to configure
+
+The script runs **as root directly on the PBS server host** and talks to the local API through `proxmox-backup-debug`. In this mode authentication is fully automatic: the tool signs a `root@pam` ticket with the local keyring and picks up the server certificate fingerprint by itself (`connect_to_localhost()` in the [PBS source](https://git.proxmox.com/?p=proxmox-backup.git;a=tree;f=src/client_helpers.rs)). **No password, API token, or fingerprint configuration is needed** — run the script on the PBS host as root and it just works. No secrets are ever stored on disk.
 
 ## Usage
 
-1. **Validate configuration:**
-   ```bash
-   ./pbs-verify-tune.sh --check-only
-   ```
-2. **Run the benchmark (as root):**
-   ```bash
-   ./pbs-verify-tune.sh
-   ```
+```bash
+# Full run with explicit options (as root)
+./pbs-verify-tune.sh --datastore backup_vm --snapshot vm/105/2026-11-29T00:30:22Z
+
+# Guided mode: missing required values are requested interactively
+./pbs-verify-tune.sh
+
+# Validate everything without running tests (preflight: dependencies,
+# PBS version >= 4.1, datastore, snapshot, running tasks)
+./pbs-verify-tune.sh --check-only
+```
+
+If you interrupt the script (Ctrl-C), the currently running verify task is stopped automatically.
+
+Before testing, the preflight verifies that the datastore and the snapshot actually exist. If the snapshot time is wrong, the script stops and lists the available snapshots — PBS would otherwise end verify tasks for missing snapshots as "successful", but with no data at all.
 
 At the end of the test, the script will output a ready-to-use command like this:
 ```bash
 proxmox-backup-manager datastore update <datastore> --tuning default-verification-readers=X,default-verification-workers=Y
 ```
+
+> **Note:** `datastore update --tuning` **replaces the entire** tuning string. If the script finds existing tuning options on the datastore, the command it prints already merges them with the new `default-verification-readers`/`default-verification-workers` values, so your other options are preserved.
+
+## Official PBS References
+
+* PBS 4.1 added verify job parallelism control (`--read-threads` / `--verify-threads` per job, and the datastore tuning keys `default-verification-readers` / `default-verification-workers`):
+  * [PBS release history / roadmap](https://pbs.proxmox.com/wiki/Roadmap)
+  * [pbs-devel patch series by Nicolas Frey](https://lore.proxmox.com/pbs-devel/20251124110427.194887-1-n.frey@proxmox.com)
+  * [Developer benchmark methodology — dropping caches before verify tests (Christian Ebner, pbs-devel)](https://lore.proxmox.com/pbs-devel/5a731352-1f77-4b15-9a22-7064b70ce519@proxmox.com)
+* [PBS docs: Verification (Maintenance Tasks)](https://pbs.proxmox.com/docs/maintenance.html)
+* [PBS docs: Datastore configuration and tuning options](https://pbs.proxmox.com/docs/storage.html)
+* PBS source code: [git.proxmox.com/proxmox-backup](https://git.proxmox.com/?p=proxmox-backup.git)
 
 ## License
 MIT License. See `LICENSE` for details.
