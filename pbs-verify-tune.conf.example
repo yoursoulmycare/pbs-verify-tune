@@ -38,8 +38,12 @@ MAX_READERS=32
 #          (measures raw disk reads; default, backwards compatible)
 #   warm — keep caches intact; shows the THEORETICAL MAXIMUM speed
 #          (CPU/RAM-bound instead of disk-bound)
-#   both — run the cold series first, then the warm series; the recommendation
-#          is based on the cold numbers, warm numbers show the upper bound
+#   both — run the cold series first, then the warm series; the final output
+#          shows a separate recommendation for each curve, RECOMMEND_MODE
+#          picks the primary one. The workers phase scans each curve at its
+#          own recommended readers (the secondary curve gets its own scan),
+#          so every recommended (readers, workers) pair is internally
+#          consistent
 # Note: on ZFS datastores drop_caches does not flush the ZFS ARC, and S3/remote
 #       backends have no local page cache at all — for those backends 'warm'
 #       or 'both' gives more meaningful results.
@@ -60,6 +64,28 @@ CACHE_MODE="cold"
 # choice (no cold runs); RECOMMEND_MODE="warm" is needed only when you also
 # want the cold curve measured alongside for diagnostics.
 RECOMMEND_MODE="cold"
+
+# Result tolerance in percent (0-50, default 5). A benchmark step counts as
+# progress only if it beats the current best speed by MORE than this value;
+# gains at or below the tolerance (including zero) are drops toward the
+# plateau stop (3 consecutive drops end the phase and the curve is not
+# re-measured afterwards). The tolerance gates the drops, the plateau
+# counters and the "VS gated-best" display; the recommendation rule (98% of the
+# peak) uses the RAW observed peak, so a gain inside the tolerance band
+# still raises the peak the threshold is computed from. Higher values stop
+# the scan earlier; 0 counts every strictly positive gain as progress.
+# Fractional values are allowed (e.g. 5.5) — the comparison is floating
+# point. In CACHE_MODE="both" the scan stops only when ALL measured curves
+# plateaued.
+TOLERANCE_PCT=5.0
+
+# Informational decode saturation scan (default off; CLI flag --decode-scan).
+# After the warm workers curve plateaus, the script keeps measuring to find
+# where decode throughput stops growing (raw decode peak; 3 steps without a
+# new peak stop the scan). Purely informational: it never affects the read
+# recommendation — the result is printed as an informational block and added
+# as the "decode saturation" row near the final recommendation.
+DECODE_SCAN=0
 
 # Safety timeout (seconds) for a single verify run. If a task does not finish
 # within this time, it is stopped and the run is counted as failed.
